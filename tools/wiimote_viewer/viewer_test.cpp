@@ -53,6 +53,30 @@ static void check_framebuffer(unsigned w, unsigned h, unsigned bits, bool swap)
 
 int main()
 {
+    Keyboard keyboard;
+    assert(keyboard.feed('m', 0) == Keyboard::MIRROR);
+    assert(keyboard.feed('M', 1) == Keyboard::MIRROR);
+    assert(keyboard.feed(27, 10) == Keyboard::NONE);
+    assert(keyboard.expire(60) == Keyboard::NONE);
+    assert(keyboard.feed('m', 70) == Keyboard::MIRROR); // Alt+M, split reads.
+    assert(keyboard.expire(200) == Keyboard::NONE);
+    for (const std::string sequence : {"\033[A", "\033OP", "\033[[A", "\033[1;5M", "\033[15~"}) {
+        uint64_t now = 300;
+        for (unsigned char ch : sequence) assert(keyboard.feed(ch, now++) == Keyboard::NONE);
+        assert(keyboard.expire(500) == Keyboard::NONE);
+        assert(keyboard.feed('m', 501) == Keyboard::MIRROR);
+    }
+    assert(keyboard.feed(27, 600) == Keyboard::NONE);
+    assert(keyboard.feed('[', 601) == Keyboard::NONE);
+    assert(keyboard.expire(702) == Keyboard::NONE); // Incomplete sequence.
+    assert(keyboard.feed('m', 703) == Keyboard::MIRROR);
+    assert(keyboard.feed(27, 800) == Keyboard::NONE);
+    assert(keyboard.expire(899) == Keyboard::NONE);
+    assert(keyboard.expire(900) == Keyboard::QUIT); // Actual Escape still exits.
+    assert(keyboard.feed('q', 901) == Keyboard::QUIT);
+    assert(keyboard.feed(3, 902) == Keyboard::QUIT); // Ctrl+C in raw mode.
+    assert(keyboard.feed('n', 903) == Keyboard::NEXT);
+    assert(keyboard.feed('r', 904) == Keyboard::RESET);
     for (auto size : {std::pair<unsigned, unsigned>{1920, 1080}, {640, 240}, {803, 607}, {320, 240}})
         for (unsigned bits : {16, 32}) for (bool swap : {false, true})
             check_framebuffer(size.first, size.second, bits, swap);
@@ -100,5 +124,5 @@ int main()
     assert(tracking.fd == -1 && !tracking.ir.have_pair);
     assert(fcntl(channel[0], F_GETFD) == -1 && errno == EBADF);
     close(channel[1]);
-    puts("Viewer input and framebuffer tests passed (1080p, downscaling, pixel formats, offsets, padding, unchanged frames).");
+    puts("Viewer keyboard, input and framebuffer tests passed.");
 }

@@ -182,6 +182,43 @@ struct Framebuffer {
     }
 };
 
+struct Keyboard {
+    enum Command { NONE = 0, QUIT = 1, NEXT = 2, MIRROR = 4, RESET = 8 };
+    enum State { TEXT, ESCAPE, CSI, SS3, LINUX_FUNCTION } state = TEXT;
+    uint64_t deadline = 0;
+    unsigned sequence_length = 0;
+    Command feed(unsigned char key, uint64_t now) {
+        // The console encodes Alt+letter as ESC,letter. Function/cursor keys
+        // also begin with ESC. Never treat a sequence prefix as an exit key.
+        if (state == ESCAPE) {
+            if (key == '[' || key == 'O') {
+                state = key == '[' ? CSI : SS3;
+                sequence_length = 0; deadline = now + 100;
+                return NONE;
+            }
+            state = TEXT; // Alt+letter uses the same command as the letter.
+        } else if (state == CSI || state == SS3 || state == LINUX_FUNCTION) {
+            if (state == CSI && !sequence_length && key == '[') state = LINUX_FUNCTION;
+            else if ((key >= 0x40 && key <= 0x7e) || key < 0x20) state = TEXT;
+            ++sequence_length;
+            deadline = now + 100;
+            return NONE;
+        }
+        if (key == 27) { state = ESCAPE; deadline = now + 100; return NONE; }
+        if (key == 'q' || key == 'Q' || key == 3) return QUIT;
+        if (key == 'n' || key == 'N' || key == '\t') return NEXT;
+        if (key == 'm' || key == 'M') return MIRROR;
+        if (key == 'r' || key == 'R') return RESET;
+        return NONE;
+    }
+    Command expire(uint64_t now) {
+        if (state == TEXT || now < deadline) return NONE;
+        bool escape = state == ESCAPE;
+        state = TEXT;
+        return escape ? QUIT : NONE;
+    }
+};
+
 struct Terminal {
     termios saved = {};
     int old_flags = -1, old_kd = -1;
@@ -193,9 +230,9 @@ struct Terminal {
         if (old_flags < 0) fail("terminal flags");
         active = true;
         termios raw = saved;
-        raw.c_lflag &= ~(ICANON | ECHO);
+        cfmakeraw(&raw); // Also disable software flow control and byte translation.
         raw.c_cc[VMIN] = 0; raw.c_cc[VTIME] = 0;
-        if (tcsetattr(0, TCSANOW, &raw) || fcntl(0, F_SETFL, old_flags | O_NONBLOCK)) fail("terminal setup");
+        if (tcsetattr(0, TCSAFLUSH, &raw) || fcntl(0, F_SETFL, old_flags | O_NONBLOCK)) fail("terminal setup");
         printf("\033[?25l"); fflush(stdout);
         if (!ioctl(0, KDGETMODE, &old_kd)) ioctl(0, KDSETMODE, KD_GRAPHICS);
     }
@@ -409,6 +446,13 @@ int main(int argc, char **argv)
         uint64_t start = milliseconds(), next_scan = 0, next_frame = 0;
         int device_count = demo ? 1 : 0;
         bool next_device = false;
+        Keyboard keyboard;
+        auto command = [&](Keyboard::Command key) {
+            if (key == Keyboard::QUIT) stopping = 1;
+            if (key == Keyboard::NEXT) next_device = true;
+            if (key == Keyboard::MIRROR) mirror = !mirror;
+            if (key == Keyboard::RESET) { t.ir.tracking_lost(); t.ir.changed = true; t.resolve(); }
+        };
         while (!stopping) {
             uint64_t now = milliseconds();
             if (seconds && now - start >= seconds * 1000) break;
@@ -431,14 +475,11 @@ int main(int argc, char **argv)
             if (fds[0].revents & (POLLERR | POLLHUP | POLLNVAL)) t.disconnect();
             else if (!demo) t.read_events();
             if (fds[1].revents & POLLIN) {
-                char key;
-                while (read(0, &key, 1) == 1) {
-                    if (key == 'q' || key == 'Q' || key == 27) stopping = 1;
-                    if (key == 'n' || key == 'N' || key == '\t') next_device = true;
-                    if (key == 'm' || key == 'M') mirror = !mirror;
-                    if (key == 'r' || key == 'R') { t.ir.tracking_lost(); t.ir.changed = true; t.resolve(); }
-                }
+                unsigned char key;
+                while (read(0, &key, 1) == 1) command(keyboard.feed(key, milliseconds()));
             }
+            // Wait briefly for following bytes before recognizing a lone ESC.
+            command(keyboard.expire(milliseconds()));
             if (!headless && now >= next_frame) { fb.show(render(t, mirror, device_count, now)); next_frame = now + 33; }
         }
         if (headless) {
