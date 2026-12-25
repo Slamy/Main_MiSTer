@@ -1,0 +1,406 @@
+// Standalone diagnostic: reuse MiSTer's pair selection without its input stack.
+#include "../../wiimote_ir.h"
+#include "font.h"
+#include <linux/fb.h>
+#include <linux/kd.h>
+#include <sys/ioctl.h>
+#include <sys/mman.h>
+#include <sys/stat.h>
+#include <fcntl.h>
+#include <unistd.h>
+#include <poll.h>
+#include <termios.h>
+#include <dirent.h>
+#include <signal.h>
+#include <chrono>
+#include <algorithm>
+#include <array>
+#include <cstdio>
+#include <cstring>
+#include <cstdlib>
+#include <cerrno>
+#include <string>
+#include <vector>
+#include <stdexcept>
+
+static volatile sig_atomic_t stopping = 0;
+static void stop(int) { stopping = 1; }
+static uint64_t milliseconds()
+{
+    return std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::steady_clock::now().time_since_epoch()).count();
+}
+static void fail(const char *what) { throw std::runtime_error(std::string(what) + ": " + strerror(errno)); }
+static constexpr int W = 800, H = 600;
+static constexpr uint32_t bg = 0x101827, white = 0xe9f0ff, grey = 0x8494ad;
+static constexpr uint32_t colours[] = {0xff6d80, 0x64e4ae, 0x68baff, 0xffd166};
+
+struct Canvas {
+    std::vector<uint32_t> pixels = std::vector<uint32_t>(W * H, bg);
+    void pixel(int x, int y, uint32_t c) { if (x >= 0 && x < W && y >= 0 && y < H) pixels[y * W + x] = c; }
+    void rect(int x, int y, int w, int h, uint32_t c)
+    { for (int j = std::max(y, 0); j < std::min(y + h, H); ++j)
+        for (int i = std::max(x, 0); i < std::min(x + w, W); ++i) pixel(i, j, c); }
+    void line(int x, int y, int xx, int yy, uint32_t c)
+    {
+        int dx = abs(xx - x), sx = x < xx ? 1 : -1;
+        int dy = -abs(yy - y), sy = y < yy ? 1 : -1, err = dx + dy;
+        for (;;) {
+            pixel(x, y, c);
+            if (x == xx && y == yy) break;
+            int e = 2 * err;
+            if (e >= dy) { err += dy; x += sx; }
+            if (e <= dx) { err += dx; y += sy; }
+        }
+    }
+    void text(int x, int y, const std::string &s, uint32_t c = white, int scale = 1)
+    {
+        for (unsigned char ch : s) {
+            for (int col = 0; col < 8; ++col)
+                for (int row = 0; row < 8; ++row)
+                    if (charfont[ch][col] & (1 << row)) rect(x + col * scale, y + row * scale, scale, scale, c);
+            x += 8 * scale;
+        }
+    }
+    void save(const char *path)
+    {
+        FILE *f = fopen(path, "wb");
+        if (!f) fail("snapshot");
+        fprintf(f, "P6\n%d %d\n255\n", W, H);
+        for (uint32_t p : pixels) {
+            unsigned char rgb[] = {static_cast<unsigned char>(p >> 16), static_cast<unsigned char>(p >> 8), static_cast<unsigned char>(p)};
+            if (fwrite(rgb, 1, 3, f) != 3) { fclose(f); throw std::runtime_error("snapshot write failed"); }
+        }
+        if (fclose(f)) fail("snapshot close");
+    }
+};
+
+struct Framebuffer {
+    int fd = -1;
+    fb_var_screeninfo v = {};
+    fb_fix_screeninfo f = {};
+    unsigned char *memory = nullptr;
+    std::vector<unsigned char> original;
+    std::array<uint32_t, 256> red = {}, green = {}, blue = {};
+    uint32_t alpha = 0;
+    ~Framebuffer() {
+        if (memory) { memcpy(memory, original.data(), original.size()); munmap(memory, f.smem_len); }
+        if (fd >= 0) close(fd);
+    }
+    void open_display(bool probe = false) {
+        fd = open("/dev/fb0", (probe ? O_RDONLY : O_RDWR) | O_CLOEXEC);
+        if (fd < 0) fail("open /dev/fb0");
+        if (ioctl(fd, FBIOGET_VSCREENINFO, &v) || ioctl(fd, FBIOGET_FSCREENINFO, &f)) fail("framebuffer information");
+        if (probe) {
+            printf("Framebuffer: %ux%u, %u bpp, stride %u, offset %u,%u\n", v.xres, v.yres, v.bits_per_pixel, f.line_length, v.xoffset, v.yoffset);
+            return;
+        }
+        if (!v.xres || !v.yres || v.xres > 8192 || v.yres > 8192 ||
+            (v.bits_per_pixel != 32 && v.bits_per_pixel != 16) || f.visual != FB_VISUAL_TRUECOLOR ||
+            v.red.length > 8 || v.green.length > 8 || v.blue.length > 8 || v.transp.length > 8 ||
+            v.red.offset + v.red.length > v.bits_per_pixel || v.green.offset + v.green.length > v.bits_per_pixel ||
+            v.blue.offset + v.blue.length > v.bits_per_pixel || v.transp.offset + v.transp.length > v.bits_per_pixel ||
+            v.red.msb_right || v.green.msb_right || v.blue.msb_right ||
+            uint64_t(v.xoffset + v.xres) * (v.bits_per_pixel / 8) > f.line_length ||
+            uint64_t(v.yoffset + v.yres) * f.line_length > f.smem_len)
+            throw std::runtime_error("Unsupported framebuffer layout");
+        original.resize(f.smem_len);
+        void *p = mmap(nullptr, f.smem_len, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+        if (p == MAP_FAILED) fail("mmap framebuffer");
+        memory = static_cast<unsigned char *>(p);
+        memcpy(original.data(), memory, original.size());
+        // Avoid per-pixel integer divisions on the Cortex-A9.
+        for (unsigned i = 0; i < 256; ++i) {
+            red[i] = component(i, v.red); green[i] = component(i, v.green); blue[i] = component(i, v.blue);
+        }
+        alpha = component(255, v.transp);
+    }
+    uint32_t component(uint32_t value, const fb_bitfield &field)
+    { return ((value * ((1u << field.length) - 1) + 127) / 255) << field.offset; }
+    void show(const Canvas &c) {
+        // Preserve the camera aspect ratio on widescreen Linux framebuffers.
+        unsigned width = std::min(v.xres, v.yres * W / H), height = width * H / W;
+        unsigned left = (v.xres - width) / 2, top = (v.yres - height) / 2;
+        unsigned bytes = v.bits_per_pixel / 8;
+        std::vector<int> source_x(v.xres, -1);
+        for (unsigned x = left; x < left + width; ++x) source_x[x] = (x - left) * W / width;
+        for (unsigned y = 0; y < v.yres; ++y) {
+            auto *row = memory + (y + v.yoffset) * f.line_length + v.xoffset * bytes;
+            const uint32_t *source = y >= top && y < top + height ? &c.pixels[((y - top) * H / height) * W] : nullptr;
+            for (unsigned x = 0; x < v.xres; ++x) {
+                uint32_t p = source && source_x[x] >= 0 ? source[source_x[x]] : bg;
+                uint32_t out = red[(p >> 16) & 255] | green[(p >> 8) & 255] | blue[p & 255] | alpha;
+                memcpy(row + x * bytes, &out, bytes);
+            }
+        }
+    }
+};
+
+struct Terminal {
+    termios saved = {};
+    int old_flags = -1, old_kd = -1;
+    bool active = false;
+    void setup() {
+        if (!isatty(STDIN_FILENO)) throw std::runtime_error("Launch from MiSTer's Scripts menu, or use --headless");
+        if (tcgetattr(0, &saved)) fail("terminal settings");
+        old_flags = fcntl(0, F_GETFL);
+        if (old_flags < 0) fail("terminal flags");
+        active = true;
+        termios raw = saved;
+        raw.c_lflag &= ~(ICANON | ECHO);
+        raw.c_cc[VMIN] = 0; raw.c_cc[VTIME] = 0;
+        if (tcsetattr(0, TCSANOW, &raw) || fcntl(0, F_SETFL, old_flags | O_NONBLOCK)) fail("terminal setup");
+        printf("\033[?25l"); fflush(stdout);
+        if (!ioctl(0, KDGETMODE, &old_kd)) ioctl(0, KDSETMODE, KD_GRAPHICS);
+    }
+    ~Terminal() {
+        if (active) {
+            if (old_kd >= 0) ioctl(0, KDSETMODE, old_kd);
+            tcsetattr(0, TCSANOW, &saved);
+            fcntl(0, F_SETFL, old_flags);
+            printf("\033[?25h\033[2J\033[H"); fflush(stdout);
+        }
+    }
+};
+
+struct Node { std::string path, name, uniq; };
+static std::vector<Node> scan()
+{
+    std::vector<Node> nodes;
+    DIR *dir = opendir("/dev/input");
+    if (!dir) return nodes;
+    while (dirent *entry = readdir(dir)) {
+        if (strncmp(entry->d_name, "event", 5)) continue;
+        std::string path = std::string("/dev/input/") + entry->d_name;
+        int fd = open(path.c_str(), O_RDONLY | O_NONBLOCK | O_CLOEXEC);
+        if (fd < 0) continue;
+        char name[256] = {}, uniq[128] = {};
+        input_id id = {};
+        ioctl(fd, EVIOCGNAME(sizeof(name)), name);
+        ioctl(fd, EVIOCGUNIQ(sizeof(uniq)), uniq);
+        ioctl(fd, EVIOCGID, &id);
+        if (id.vendor == 0x057e && (id.product == 0x0306 || id.product == 0x0330))
+            nodes.push_back({path, name, uniq});
+        close(fd);
+    }
+    closedir(dir);
+    std::sort(nodes.begin(), nodes.end(), [](const Node &a, const Node &b) { return a.path < b.path; });
+    return nodes;
+}
+static bool is_ir(const Node &n) { return n.name.find(" IR") != std::string::npos; }
+
+struct Tracking {
+    wiimote_ir_state ir;
+    Node selected;
+    int fd = -1, accel = -1, buttons = -1;
+    bool dropping = false;
+    uint64_t reports = 0, last_report = 0;
+    Tracking() { ir.reset(); }
+    ~Tracking() { disconnect(); }
+    void disconnect() {
+        for (int *p : {&fd, &accel, &buttons}) { if (*p >= 0) close(*p); *p = -1; }
+        ir.reset(); dropping = false; reports = last_report = 0;
+    }
+    void gravity() {
+        if (accel < 0 || ir.orientation_resolved) return;
+        ir.gravity_valid = false;
+        input_absinfo a[3] = {};
+        for (int i = 0; i < 3; ++i) if (ioctl(accel, EVIOCGABS(ABS_RX + i), &a[i])) return;
+        ir.set_gravity(a[0].value, a[1].value, a[2].value);
+    }
+    void resolve() {
+        gravity();
+        int x, y;
+        ir.report(x, y);
+    }
+    bool snapshot() {
+        for (int i = 0; i < 8; ++i) {
+            input_absinfo a = {};
+            if (ioctl(fd, EVIOCGABS(ABS_HAT0X + i), &a)) return false;
+            ir.update(ABS_HAT0X + i, a.value);
+        }
+        resolve();
+        return true;
+    }
+    bool alive() {
+        struct stat opened = {}, current = {};
+        return fd >= 0 && !fstat(fd, &opened) && !stat(selected.path.c_str(), &current) &&
+            opened.st_ino == current.st_ino && opened.st_rdev == current.st_rdev;
+    }
+    void connect(const Node &n, const std::vector<Node> &nodes) {
+        disconnect(); selected = n;
+        fd = open(n.path.c_str(), O_RDONLY | O_NONBLOCK | O_CLOEXEC);
+        if (fd < 0) return;
+        input_absinfo x = {}, y = {};
+        if (ioctl(fd, EVIOCGABS(ABS_HAT0X), &x) || x.maximum != 1023 ||
+            ioctl(fd, EVIOCGABS(ABS_HAT0Y), &y) || y.maximum != 767) { disconnect(); return; }
+        for (const auto &other : nodes) {
+            // Never combine sensors belonging to different remotes.
+            if (n.uniq.empty() || other.uniq != n.uniq) continue;
+            if (other.name.find("Accelerometer") != std::string::npos && accel < 0)
+                accel = open(other.path.c_str(), O_RDONLY | O_NONBLOCK | O_CLOEXEC);
+            if (other.name == "Nintendo Wii Remote" && buttons < 0)
+                buttons = open(other.path.c_str(), O_RDONLY | O_NONBLOCK | O_CLOEXEC);
+        }
+        if (!snapshot()) disconnect();
+    }
+    void read_events() {
+        input_event e;
+        while (fd >= 0) {
+            ssize_t count = read(fd, &e, sizeof(e));
+            if (count < 0 && errno == EINTR) continue;
+            if (count < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) break;
+            if (count != sizeof(e)) { disconnect(); break; }
+            if (e.type == EV_SYN && e.code == SYN_DROPPED) { dropping = true; ir.tracking_lost(); }
+            else if (e.type == EV_SYN && e.code == SYN_REPORT) {
+                if (dropping) { dropping = false; if (!snapshot()) { disconnect(); break; } }
+                else resolve();
+                ++reports; last_report = milliseconds();
+            } else if (!dropping && e.type == EV_ABS) ir.update(e.code, e.value);
+        }
+        while (buttons >= 0 && read(buttons, &e, sizeof(e)) == sizeof(e))
+            if (e.type == EV_KEY && e.value == 1 && (e.code == BTN_MODE || e.code == KEY_HOME)) stopping = 1;
+    }
+};
+
+static Canvas render(const Tracking &t, bool mirror, int devices, uint64_t now)
+{
+    Canvas c;
+    c.text(24, 18, "WIIMOTE IR TRACKING", white, 2);
+    c.text(24, 48, !t.selected.path.empty() && (t.fd >= 0 || t.selected.uniq == "DEMO") ?
+        t.selected.uniq + "  " + t.selected.path : "Waiting for a Wiimote IR device...", grey);
+    char msg[160];
+    int visible = 0;
+    for (const auto &point : t.ir.point) visible += wiimote_ir_state::visible(point);
+    snprintf(msg, sizeof(msg), "%d/4 points   %d remote(s)   %s   %s", visible, devices,
+        t.ir.have_pair ? "PAIR TRACKED" : "NO USABLE PAIR", mirror ? "MIRRORED" : "RAW VIEW");
+    c.text(24, 70, msg, t.ir.have_pair ? colours[1] : colours[3]);
+    constexpr int px = 180, py = 102, pw = 440, ph = 330;
+    c.rect(px - 1, py - 1, pw + 2, ph + 2, grey);
+    c.rect(px, py, pw, ph, 0x080e19);
+    for (int i = 1; i < 4; ++i) {
+        c.line(px + pw * i / 4, py, px + pw * i / 4, py + ph - 1, 0x253147);
+        c.line(px, py + ph * i / 4, px + pw - 1, py + ph * i / 4, 0x253147);
+    }
+    auto sx = [=](int x) { return px + (mirror ? 1023 - x : x) * (pw - 1) / 1023; };
+    auto sy = [=](int y) { return py + y * (ph - 1) / 767; };
+    c.text(px, py - 16, mirror ? "X: 1023" : "X: 0", grey);
+    c.text(px + pw - 64, py - 16, mirror ? "X: 0" : "X: 1023", grey);
+    c.text(24, py, "Y: 0", grey); c.text(24, py + ph - 8, "Y: 767", grey);
+    if (t.ir.have_pair) {
+        const auto &p = t.ir.previous;
+        c.line(sx(p[0][0]), sy(p[0][1]), sx(p[1][0]), sy(p[1][1]), white);
+        int x = sx((p[0][0] + p[1][0]) / 2), y = sy((p[0][1] + p[1][1]) / 2);
+        c.line(x - 6, y, x + 6, y, white); c.line(x, y - 6, x, y + 6, white);
+    }
+    for (int i = 0; i < 4; ++i) {
+        const auto &p = t.ir.point[i];
+        if (wiimote_ir_state::visible(p)) {
+            int x = sx(p[0]), y = sy(p[1]);
+            c.rect(x - 4, y - 4, 9, 9, colours[i]);
+            // Keep the slot label inside the plot even at the camera edges.
+            c.text(std::min(x + 7, px + pw - 9), std::max(y - 12, py), std::to_string(i + 1), colours[i]);
+            snprintf(msg, sizeof(msg), "%d: X=%4d Y=%3d", i + 1, p[0], p[1]);
+        } else snprintf(msg, sizeof(msg), "%d: NOT VISIBLE", i + 1);
+        c.text(24 + (i % 2) * 380, 450 + (i / 2) * 18, msg, colours[i]);
+    }
+    if (t.ir.have_pair) {
+        const auto &p = t.ir.previous;
+        double dx = p[1][0] - p[0][0], dy = p[1][1] - p[0][1];
+        snprintf(msg, sizeof(msg), "Midpoint %.1f,%.1f  Separation %.1f px  Roll %.1f deg",
+            (p[0][0] + p[1][0]) / 2.0, (p[0][1] + p[1][1]) / 2.0, hypot(dx, dy), atan2(dy, dx) * 180 / 3.141592653589793);
+    } else snprintf(msg, sizeof(msg), "Need two points at least 8 camera pixels apart.");
+    c.text(24, 496, msg);
+    snprintf(msg, sizeof(msg), "Reports: %llu  Gravity: %s  %s", static_cast<unsigned long long>(t.reports),
+        t.accel >= 0 ? "available" : "unavailable", t.last_report && now - t.last_report < 2000 ? "Coordinates updating" : "No recent coordinate changes");
+    c.text(24, 518, msg, grey);
+    c.text(24, 546, "Q/Esc/Home: exit   N/Tab: next remote   R: reset   M: mirror");
+    c.text(24, 570, "Raw camera points | No aim filter | Sensitivity unchanged", grey);
+    return c;
+}
+
+int main(int argc, char **argv)
+{
+    try {
+        bool probe = false, headless = false, demo = false, mirror = false;
+        const char *snapshot = nullptr;
+        double seconds = 0;
+        for (int i = 1; i < argc; ++i) {
+            std::string a = argv[i];
+            if (a == "--probe") probe = true;
+            else if (a == "--headless") headless = true;
+            else if (a == "--demo") demo = true;
+            else if (a == "--snapshot" && i + 1 < argc) snapshot = argv[++i];
+            else if (a == "--seconds" && i + 1 < argc) {
+                char *end = nullptr;
+                seconds = strtod(argv[++i], &end);
+                if (*end || !std::isfinite(seconds) || seconds <= 0 || seconds > 86400) throw std::runtime_error("Invalid --seconds value");
+            } else {
+                printf("Usage: %s [--probe | --headless | --demo] [--seconds N] [--snapshot FILE]\n", argv[0]);
+                return a == "--help" ? 0 : 1;
+            }
+        }
+        if (snapshot && !demo) throw std::runtime_error("--snapshot requires --demo");
+        if (probe) {
+            for (const auto &n : scan()) if (is_ir(n)) printf("IR: %s %s [%s]\n", n.path.c_str(), n.name.c_str(), n.uniq.c_str());
+            Framebuffer f; f.open_display(true); return 0;
+        }
+        Tracking t;
+        if (demo) {
+            t.selected = {"synthetic points", "Demo", "DEMO"};
+            t.ir.update(ABS_HAT0X, 300); t.ir.update(ABS_HAT0Y, 330);
+            t.ir.update(ABS_HAT1X, 700); t.ir.update(ABS_HAT1Y, 400);
+            t.resolve();
+            // Add an extra light after acquiring the pair to exercise continuity.
+            t.ir.update(ABS_HAT2X, 900); t.ir.update(ABS_HAT2Y, 100); t.resolve();
+            if (snapshot) { render(t, mirror, 1, milliseconds()).save(snapshot); return 0; }
+        }
+        signal(SIGINT, stop); signal(SIGTERM, stop); signal(SIGHUP, stop);
+        // Destroy framebuffer first, then restore the console renderer.
+        Terminal terminal;
+        Framebuffer fb;
+        if (!headless) { terminal.setup(); fb.open_display(); }
+        uint64_t start = milliseconds(), next_scan = 0, next_frame = 0;
+        int device_count = demo ? 1 : 0;
+        bool next_device = false;
+        while (!stopping) {
+            uint64_t now = milliseconds();
+            if (seconds && now - start >= seconds * 1000) break;
+            if (!demo && (now >= next_scan || next_device)) {
+                auto nodes = scan();
+                std::vector<Node> remotes;
+                for (const auto &n : nodes) if (is_ir(n)) remotes.push_back(n);
+                device_count = remotes.size();
+                if (!t.alive()) t.disconnect();
+                if (!remotes.empty() && (t.fd < 0 || next_device)) {
+                    size_t chosen = 0;
+                    if (next_device) for (size_t j = 0; j < remotes.size(); ++j)
+                        if (remotes[j].path == t.selected.path) chosen = (j + 1) % remotes.size();
+                    t.connect(remotes[chosen], nodes);
+                }
+                next_scan = now + 1000; next_device = false;
+            }
+            pollfd fds[] = {{t.fd, POLLIN, 0}, {headless ? -1 : 0, POLLIN, 0}, {t.buttons, POLLIN, 0}};
+            if (poll(fds, 3, 10) < 0 && errno != EINTR) fail("poll");
+            if (fds[0].revents & (POLLERR | POLLHUP | POLLNVAL)) t.disconnect();
+            else if (!demo) t.read_events();
+            if (fds[1].revents & POLLIN) {
+                char key;
+                while (read(0, &key, 1) == 1) {
+                    if (key == 'q' || key == 'Q' || key == 27) stopping = 1;
+                    if (key == 'n' || key == 'N' || key == '\t') next_device = true;
+                    if (key == 'm' || key == 'M') mirror = !mirror;
+                    if (key == 'r' || key == 'R') { t.ir.tracking_lost(); t.ir.changed = true; t.resolve(); }
+                }
+            }
+            if (!headless && now >= next_frame) { fb.show(render(t, mirror, device_count, now)); next_frame = now + 33; }
+        }
+        if (headless) {
+            printf("Device: %s [%s], reports=%llu, pair=%s\n", t.selected.path.c_str(), t.selected.uniq.c_str(),
+                static_cast<unsigned long long>(t.reports), t.ir.have_pair ? "yes" : "no");
+            for (int i = 0; i < 4; ++i) printf("Point %d: %d,%d %s\n", i + 1, t.ir.point[i][0], t.ir.point[i][1],
+                wiimote_ir_state::visible(t.ir.point[i]) ? "visible" : "not visible");
+        }
+        return 0;
+    } catch (const std::exception &e) { fprintf(stderr, "Wiimote viewer: %s\n", e.what()); return 1; }
+}
