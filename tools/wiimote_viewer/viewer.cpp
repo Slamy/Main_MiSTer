@@ -83,6 +83,12 @@ struct Framebuffer {
     std::vector<unsigned char> original;
     std::array<uint32_t, 256> red = {}, green = {}, blue = {};
     uint32_t alpha = 0;
+    unsigned width = 0, height = 0, left = 0, top = 0, bytes = 0;
+    std::vector<unsigned> source_x;
+    std::array<unsigned, W + 1> x_edge = {};
+    std::array<unsigned, H + 1> y_edge = {};
+    std::vector<unsigned char> row_buffer;
+    std::vector<uint32_t> previous;
     ~Framebuffer() {
         if (memory) { memcpy(memory, original.data(), original.size()); munmap(memory, f.smem_len); }
         if (fd >= 0) close(fd);
@@ -109,29 +115,69 @@ struct Framebuffer {
         if (p == MAP_FAILED) fail("mmap framebuffer");
         memory = static_cast<unsigned char *>(p);
         memcpy(original.data(), memory, original.size());
-        // Avoid per-pixel integer divisions on the Cortex-A9.
+        prepare();
+    }
+    uint32_t component(uint32_t value, const fb_bitfield &field)
+    { return ((value * ((1u << field.length) - 1) + 127) / 255) << field.offset; }
+    uint32_t pack(uint32_t p) const
+    { return red[(p >> 16) & 255] | green[(p >> 8) & 255] | blue[p & 255] | alpha; }
+    void prepare() {
+        // All scaling and format setup is constant for the display session.
+        width = std::min(v.xres, v.yres * W / H); height = width * H / W;
+        left = (v.xres - width) / 2; top = (v.yres - height) / 2;
+        bytes = v.bits_per_pixel / 8;
+        if (!width || !height) throw std::runtime_error("Framebuffer is too small");
+        source_x.resize(width);
+        for (unsigned x = 0; x < width; ++x) source_x[x] = x * W / width;
+        // Inverse nearest-neighbour mapping: every destination pixel sampling
+        // source column/row i lies in [edge[i], edge[i + 1]). This also handles
+        // downscaling, where some source pixels have no destination pixels.
+        for (unsigned x = 0; x <= W; ++x) x_edge[x] = (x * width + W - 1) / W;
+        for (unsigned y = 0; y <= H; ++y) y_edge[y] = (y * height + H - 1) / H;
+        row_buffer.resize(v.xres * bytes);
+        previous.clear();
         for (unsigned i = 0; i < 256; ++i) {
             red[i] = component(i, v.red); green[i] = component(i, v.green); blue[i] = component(i, v.blue);
         }
         alpha = component(255, v.transp);
     }
-    uint32_t component(uint32_t value, const fb_bitfield &field)
-    { return ((value * ((1u << field.length) - 1) + 127) / 255) << field.offset; }
     void show(const Canvas &c) {
-        // Preserve the camera aspect ratio on widescreen Linux framebuffers.
-        unsigned width = std::min(v.xres, v.yres * W / H), height = width * H / W;
-        unsigned left = (v.xres - width) / 2, top = (v.yres - height) / 2;
-        unsigned bytes = v.bits_per_pixel / 8;
-        std::vector<int> source_x(v.xres, -1);
-        for (unsigned x = left; x < left + width; ++x) source_x[x] = (x - left) * W / width;
-        for (unsigned y = 0; y < v.yres; ++y) {
-            auto *row = memory + (y + v.yoffset) * f.line_length + v.xoffset * bytes;
-            const uint32_t *source = y >= top && y < top + height ? &c.pixels[((y - top) * H / height) * W] : nullptr;
-            for (unsigned x = 0; x < v.xres; ++x) {
-                uint32_t p = source && source_x[x] >= 0 ? source[source_x[x]] : bg;
-                uint32_t out = red[(p >> 16) & 255] | green[(p >> 8) & 255] | blue[p & 255] | alpha;
-                memcpy(row + x * bytes, &out, bytes);
+        const bool first_frame = previous.empty();
+        if (first_frame) {
+            previous.resize(W * H);
+            uint32_t background = pack(bg);
+            for (unsigned x = 0; x < v.xres; ++x) memcpy(row_buffer.data() + x * bytes, &background, bytes);
+            // Letterbox bars are static. Write them only once.
+            for (unsigned y = 0; y < v.yres; ++y)
+                memcpy(memory + (y + v.yoffset) * f.line_length + v.xoffset * bytes, row_buffer.data(), v.xres * bytes);
+        }
+        for (unsigned sy = 0; sy < H; ++sy) {
+            const uint32_t *source = &c.pixels[sy * W];
+            uint32_t *last = &previous[sy * W];
+            if (!first_frame && !memcmp(source, last, W * sizeof(uint32_t))) continue;
+            unsigned first = 0, end = W;
+            if (!first_frame) {
+                while (first < W && source[first] == last[first]) ++first;
+                while (end > first && source[end - 1] == last[end - 1]) --end;
             }
+            unsigned x0 = x_edge[first], x1 = x_edge[end];
+            // Convert each changed span once in cached RAM, then use bulk
+            // writes to the framebuffer. Reuse it for repeated scaled rows.
+            if (bytes == 4) {
+                for (unsigned x = x0; x < x1; ++x) {
+                    uint32_t out = pack(source[source_x[x]]);
+                    memcpy(row_buffer.data() + x * 4, &out, 4);
+                }
+            } else {
+                for (unsigned x = x0; x < x1; ++x) {
+                    uint16_t out = pack(source[source_x[x]]);
+                    memcpy(row_buffer.data() + x * 2, &out, 2);
+                }
+            }
+            if (x1 > x0) for (unsigned y = y_edge[sy]; y < y_edge[sy + 1]; ++y)
+                memcpy(memory + (y + top + v.yoffset) * f.line_length + (x0 + left + v.xoffset) * bytes,
+                    row_buffer.data() + x0 * bytes, (x1 - x0) * bytes);
+            memcpy(last, source, W * sizeof(uint32_t));
         }
     }
 };

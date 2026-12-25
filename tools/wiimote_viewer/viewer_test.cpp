@@ -3,8 +3,59 @@
 #undef main
 #include <cassert>
 
+static void check_framebuffer(unsigned w, unsigned h, unsigned bits, bool swap)
+{
+    Framebuffer fb;
+    fb.v.xres = w; fb.v.yres = h; fb.v.xoffset = 3; fb.v.yoffset = 2;
+    fb.v.bits_per_pixel = bits;
+    fb.v.red = {swap ? 0u : (bits == 32 ? 16u : 11u), bits == 32 ? 8u : 5u, 0};
+    fb.v.green = {bits == 32 ? 8u : 5u, bits == 32 ? 8u : 6u, 0};
+    fb.v.blue = {swap ? (bits == 32 ? 16u : 11u) : 0u, bits == 32 ? 8u : 5u, 0};
+    fb.v.transp = bits == 32 ? fb_bitfield{24, 8, 0} : fb_bitfield{0, 0, 0};
+    unsigned bytes = bits / 8;
+    fb.f.line_length = (w + 7) * bytes + 16;
+    fb.f.smem_len = (h + 5) * fb.f.line_length;
+    void *p = mmap(nullptr, fb.f.smem_len, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    assert(p != MAP_FAILED);
+    fb.memory = static_cast<unsigned char *>(p);
+    fb.original.assign(fb.f.smem_len, 0xa5);
+    memcpy(fb.memory, fb.original.data(), fb.original.size());
+    fb.prepare();
+    Canvas canvas;
+    std::vector<unsigned char> expected = fb.original;
+    for (unsigned frame = 0; frame < 5; ++frame) {
+        // Exercise erasure, both edges, unsampled pixels and distant spans.
+        if (frame == 1) {
+            canvas.rect(0, 0, 33, 17, colours[0]);
+            canvas.rect(750, 580, 50, 20, colours[1]);
+            canvas.line(23, 70, 590, 333, white);
+        }
+        if (frame == 2) canvas = Canvas();
+        if (frame == 3) { canvas.pixel(799, 599, colours[2]); canvas.pixel(1, 1, white); }
+        fb.show(canvas);
+        unsigned width = std::min(w, h * W / H), height = width * H / W;
+        unsigned left = (w - width) / 2, top = (h - height) / 2;
+        // Independent, full-frame reference using the original forward map.
+        for (unsigned y = 0; y < h; ++y) for (unsigned x = 0; x < w; ++x) {
+            uint32_t colour = bg;
+            if (x >= left && x < left + width && y >= top && y < top + height)
+                colour = canvas.pixels[((y - top) * H / height) * W + (x - left) * W / width];
+            uint32_t packed = fb.pack(colour);
+            memcpy(expected.data() + (y + fb.v.yoffset) * fb.f.line_length + (x + fb.v.xoffset) * bytes, &packed, bytes);
+        }
+        assert(!memcmp(fb.memory, expected.data(), expected.size()));
+    }
+    // An unchanged frame must make no framebuffer writes at all.
+    assert(!mprotect(fb.memory, fb.f.smem_len, PROT_READ));
+    fb.show(canvas);
+    assert(!mprotect(fb.memory, fb.f.smem_len, PROT_READ | PROT_WRITE));
+}
+
 int main()
 {
+    for (auto size : {std::pair<unsigned, unsigned>{1920, 1080}, {640, 240}, {803, 607}, {320, 240}})
+        for (unsigned bits : {16, 32}) for (bool swap : {false, true})
+            check_framebuffer(size.first, size.second, bits, swap);
     // A nonblocking pipe exercises the actual evdev event consumer without
     // requiring Bluetooth hardware or creating system input devices.
     int channel[2];
@@ -49,5 +100,5 @@ int main()
     assert(tracking.fd == -1 && !tracking.ir.have_pair);
     assert(fcntl(channel[0], F_GETFD) == -1 && errno == EBADF);
     close(channel[1]);
-    puts("Viewer event, pair selection, tracking loss, rendering and cleanup tests passed.");
+    puts("Viewer input and framebuffer tests passed (1080p, downscaling, pixel formats, offsets, padding, unchanged frames).");
 }
