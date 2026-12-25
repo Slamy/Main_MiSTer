@@ -23,6 +23,19 @@ static void check_framebuffer(unsigned w, unsigned h, unsigned bits, bool swap)
     fb.prepare();
     Canvas canvas;
     std::vector<unsigned char> expected = fb.original;
+    auto verify = [&](const Canvas &image) {
+        unsigned width = std::min(w, h * W / H), height = width * H / W;
+        unsigned left = (w - width) / 2, top = (h - height) / 2;
+        // Independent, full-frame reference using the original forward map.
+        for (unsigned y = 0; y < h; ++y) for (unsigned x = 0; x < w; ++x) {
+            uint32_t colour = bg;
+            if (x >= left && x < left + width && y >= top && y < top + height)
+                colour = image.pixels[((y - top) * H / height) * W + (x - left) * W / width];
+            uint32_t packed = fb.pack(colour);
+            memcpy(expected.data() + (y + fb.v.yoffset) * fb.f.line_length + (x + fb.v.xoffset) * bytes, &packed, bytes);
+        }
+        assert(!memcmp(fb.memory, expected.data(), expected.size()));
+    };
     for (unsigned frame = 0; frame < 5; ++frame) {
         // Exercise erasure, both edges, unsampled pixels and distant spans.
         if (frame == 1) {
@@ -33,26 +46,43 @@ static void check_framebuffer(unsigned w, unsigned h, unsigned bits, bool swap)
         if (frame == 2) canvas = Canvas();
         if (frame == 3) { canvas.pixel(799, 599, colours[2]); canvas.pixel(1, 1, white); }
         fb.show(canvas);
-        unsigned width = std::min(w, h * W / H), height = width * H / W;
-        unsigned left = (w - width) / 2, top = (h - height) / 2;
-        // Independent, full-frame reference using the original forward map.
-        for (unsigned y = 0; y < h; ++y) for (unsigned x = 0; x < w; ++x) {
-            uint32_t colour = bg;
-            if (x >= left && x < left + width && y >= top && y < top + height)
-                colour = canvas.pixels[((y - top) * H / height) * W + (x - left) * W / width];
-            uint32_t packed = fb.pack(colour);
-            memcpy(expected.data() + (y + fb.v.yoffset) * fb.f.line_length + (x + fb.v.xoffset) * bytes, &packed, bytes);
-        }
-        assert(!memcmp(fb.memory, expected.data(), expected.size()));
+        verify(canvas);
     }
     // An unchanged frame must make no framebuffer writes at all.
     assert(!mprotect(fb.memory, fb.f.smem_len, PROT_READ));
     fb.show(canvas);
     assert(!mprotect(fb.memory, fb.f.smem_len, PROT_READ | PROT_WRITE));
+
+    Renderer renderer;
+    Tracking tracking;
+    std::vector<uint32_t> last_details;
+    for (unsigned frame = 0; frame < 8; ++frame) {
+        uint64_t now = frame * 16;
+        // Move markers to camera edges, lose tracking, then mirror/reacquire.
+        tracking.ir.point[0][0] = frame * 146; tracking.ir.point[0][1] = frame * 100;
+        tracking.ir.point[1][0] = 1023 - frame * 146; tracking.ir.point[1][1] = 767 - frame * 100;
+        if (frame == 2) tracking.ir.point[1][1] = 1023;
+        tracking.ir.changed = true; tracking.resolve();
+        bool mirror = frame >= 4;
+        renderer.show(fb, tracking, mirror, 1, now);
+        Canvas reference = render(tracking, mirror, 1, now);
+        for (unsigned y = plot_top; y < plot_bottom; ++y)
+            assert(!memcmp(&renderer.canvas.pixels[y * W + plot_left], &reference.pixels[y * W + plot_left],
+                (plot_right - plot_left) * sizeof(uint32_t)));
+        if (!frame) last_details.assign(renderer.canvas.pixels.begin() + plot_bottom * W, renderer.canvas.pixels.end());
+        if (frame == 1) assert(std::equal(last_details.begin(), last_details.end(), renderer.canvas.pixels.begin() + plot_bottom * W));
+        if (!frame || frame == 4) assert(renderer.canvas.pixels == reference.pixels);
+        verify(renderer.canvas); // Partial transfers must match a full redraw.
+    }
 }
 
 int main()
 {
+    FrameClock clock;
+    for (int i = 0; i < 600; ++i) clock.advance(clock.next);
+    assert(clock.next == 10000000 && clock.fraction == 0);
+    clock.advance(10300000);
+    assert(clock.next > 10300000 && clock.next <= 10316667);
     Keyboard keyboard;
     assert(keyboard.feed('m', 0) == Keyboard::MIRROR);
     assert(keyboard.feed('M', 1) == Keyboard::MIRROR);

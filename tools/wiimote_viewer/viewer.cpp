@@ -30,6 +30,24 @@ static uint64_t milliseconds()
     return std::chrono::duration_cast<std::chrono::milliseconds>(
         std::chrono::steady_clock::now().time_since_epoch()).count();
 }
+static uint64_t microseconds()
+{
+    return std::chrono::duration_cast<std::chrono::microseconds>(
+        std::chrono::steady_clock::now().time_since_epoch()).count();
+}
+struct FrameClock {
+    uint64_t next = 0;
+    unsigned fraction = 0;
+    void advance(uint64_t now) {
+        // Exactly 60 deadlines per second, without drifting to 62.5 Hz (16 ms)
+        // or adding rendering time to the next interval. Skip missed frames.
+        do {
+            next += 16666;
+            fraction += 40;
+            if (fraction >= 60) { ++next; fraction -= 60; }
+        } while (next <= now);
+    }
+};
 static void fail(const char *what) { throw std::runtime_error(std::string(what) + ": " + strerror(errno)); }
 static constexpr int W = 800, H = 600;
 static constexpr uint32_t bg = 0x101827, white = 0xe9f0ff, grey = 0x8494ad;
@@ -141,9 +159,11 @@ struct Framebuffer {
         }
         alpha = component(255, v.transp);
     }
-    void show(const Canvas &c) {
+    void show(const Canvas &c, unsigned begin_x = 0, unsigned begin_y = 0,
+              unsigned end_x = W, unsigned end_y = H) {
         const bool first_frame = previous.empty();
         if (first_frame) {
+            begin_x = begin_y = 0; end_x = W; end_y = H;
             previous.resize(W * H);
             uint32_t background = pack(bg);
             for (unsigned x = 0; x < v.xres; ++x) memcpy(row_buffer.data() + x * bytes, &background, bytes);
@@ -151,13 +171,13 @@ struct Framebuffer {
             for (unsigned y = 0; y < v.yres; ++y)
                 memcpy(memory + (y + v.yoffset) * f.line_length + v.xoffset * bytes, row_buffer.data(), v.xres * bytes);
         }
-        for (unsigned sy = 0; sy < H; ++sy) {
+        for (unsigned sy = begin_y; sy < end_y; ++sy) {
             const uint32_t *source = &c.pixels[sy * W];
             uint32_t *last = &previous[sy * W];
-            if (!first_frame && !memcmp(source, last, W * sizeof(uint32_t))) continue;
-            unsigned first = 0, end = W;
+            if (!first_frame && !memcmp(source + begin_x, last + begin_x, (end_x - begin_x) * sizeof(uint32_t))) continue;
+            unsigned first = begin_x, end = end_x;
             if (!first_frame) {
-                while (first < W && source[first] == last[first]) ++first;
+                while (first < end_x && source[first] == last[first]) ++first;
                 while (end > first && source[end - 1] == last[end - 1]) --end;
             }
             unsigned x0 = x_edge[first], x1 = x_edge[end];
@@ -177,7 +197,7 @@ struct Framebuffer {
             if (x1 > x0) for (unsigned y = y_edge[sy]; y < y_edge[sy + 1]; ++y)
                 memcpy(memory + (y + top + v.yoffset) * f.line_length + (x0 + left + v.xoffset) * bytes,
                     row_buffer.data() + x0 * bytes, (x1 - x0) * bytes);
-            memcpy(last, source, W * sizeof(uint32_t));
+            memcpy(last + begin_x, source + begin_x, (end_x - begin_x) * sizeof(uint32_t));
         }
     }
 };
@@ -254,6 +274,15 @@ static std::vector<Node> scan()
     if (!dir) return nodes;
     while (dirent *entry = readdir(dir)) {
         if (strncmp(entry->d_name, "event", 5)) continue;
+        // Inspect sysfs first: opening every evdev node can activate unrelated
+        // motion sensors, then block on their teardown during each rescan.
+        std::string name_path = std::string("/sys/class/input/") + entry->d_name + "/device/name";
+        FILE *name_file = fopen(name_path.c_str(), "r");
+        char candidate[256] = {};
+        if (!name_file) continue;
+        bool remote = fgets(candidate, sizeof(candidate), name_file) && strstr(candidate, "Nintendo Wii Remote");
+        fclose(name_file);
+        if (!remote) continue;
         std::string path = std::string("/dev/input/") + entry->d_name;
         int fd = open(path.c_str(), O_RDONLY | O_NONBLOCK | O_CLOEXEC);
         if (fd < 0) continue;
@@ -346,30 +375,25 @@ struct Tracking {
     }
 };
 
-static Canvas render(const Tracking &t, bool mirror, int devices, uint64_t now)
+static constexpr int px = 180, py = 102, pw = 440, ph = 330;
+// Include marker/cross overhangs while leaving the axis labels outside.
+static constexpr unsigned plot_left = px - 8, plot_top = py - 8;
+static constexpr unsigned plot_right = px + pw + 8, plot_bottom = py + ph + 8;
+
+static void draw_grid(Canvas &c)
 {
-    Canvas c;
-    c.text(24, 18, "WIIMOTE IR TRACKING", white, 2);
-    c.text(24, 48, !t.selected.path.empty() && (t.fd >= 0 || t.selected.uniq == "DEMO") ?
-        t.selected.uniq + "  " + t.selected.path : "Waiting for a Wiimote IR device...", grey);
-    char msg[160];
-    int visible = 0;
-    for (const auto &point : t.ir.point) visible += wiimote_ir_state::visible(point);
-    snprintf(msg, sizeof(msg), "%d/4 points   %d remote(s)   %s   %s", visible, devices,
-        t.ir.have_pair ? "PAIR TRACKED" : "NO USABLE PAIR", mirror ? "MIRRORED" : "RAW VIEW");
-    c.text(24, 70, msg, t.ir.have_pair ? colours[1] : colours[3]);
-    constexpr int px = 180, py = 102, pw = 440, ph = 330;
     c.rect(px - 1, py - 1, pw + 2, ph + 2, grey);
     c.rect(px, py, pw, ph, 0x080e19);
     for (int i = 1; i < 4; ++i) {
         c.line(px + pw * i / 4, py, px + pw * i / 4, py + ph - 1, 0x253147);
         c.line(px, py + ph * i / 4, px + pw - 1, py + ph * i / 4, 0x253147);
     }
+}
+
+static void draw_points(Canvas &c, const Tracking &t, bool mirror)
+{
     auto sx = [=](int x) { return px + (mirror ? 1023 - x : x) * (pw - 1) / 1023; };
     auto sy = [=](int y) { return py + y * (ph - 1) / 767; };
-    c.text(px, py - 16, mirror ? "X: 1023" : "X: 0", grey);
-    c.text(px + pw - 64, py - 16, mirror ? "X: 0" : "X: 1023", grey);
-    c.text(24, py, "Y: 0", grey); c.text(24, py + ph - 8, "Y: 767", grey);
     if (t.ir.have_pair) {
         const auto &p = t.ir.previous;
         c.line(sx(p[0][0]), sy(p[0][1]), sx(p[1][0]), sy(p[1][1]), white);
@@ -383,8 +407,31 @@ static Canvas render(const Tracking &t, bool mirror, int devices, uint64_t now)
             c.rect(x - 4, y - 4, 9, 9, colours[i]);
             // Keep the slot label inside the plot even at the camera edges.
             c.text(std::min(x + 7, px + pw - 9), std::max(y - 12, py), std::to_string(i + 1), colours[i]);
+        }
+    }
+}
+
+static void draw_details(Canvas &c, const Tracking &t, bool mirror, int devices, uint64_t now)
+{
+    c.rect(0, 0, W, plot_top, bg);
+    c.rect(0, plot_bottom, W, H - plot_bottom, bg);
+    c.text(24, 18, "WIIMOTE IR TRACKING", white, 2);
+    c.text(24, 48, !t.selected.path.empty() && (t.fd >= 0 || t.selected.uniq == "DEMO") ?
+        t.selected.uniq + "  " + t.selected.path : "Waiting for a Wiimote IR device...", grey);
+    char msg[160];
+    int visible = 0;
+    for (const auto &point : t.ir.point) visible += wiimote_ir_state::visible(point);
+    snprintf(msg, sizeof(msg), "%d/4 points   %d remote(s)   %s   %s", visible, devices,
+        t.ir.have_pair ? "PAIR TRACKED" : "NO USABLE PAIR", mirror ? "MIRRORED" : "RAW VIEW");
+    c.text(24, 70, msg, t.ir.have_pair ? colours[1] : colours[3]);
+    c.text(px, py - 16, mirror ? "X: 1023" : "X: 0", grey);
+    c.text(px + pw - 64, py - 16, mirror ? "X: 0" : "X: 1023", grey);
+    c.text(24, py, "Y: 0", grey); c.text(24, py + ph - 8, "Y: 767", grey);
+    for (int i = 0; i < 4; ++i) {
+        const auto &p = t.ir.point[i];
+        if (wiimote_ir_state::visible(p))
             snprintf(msg, sizeof(msg), "%d: X=%4d Y=%3d", i + 1, p[0], p[1]);
-        } else snprintf(msg, sizeof(msg), "%d: NOT VISIBLE", i + 1);
+        else snprintf(msg, sizeof(msg), "%d: NOT VISIBLE", i + 1);
         c.text(24 + (i % 2) * 380, 450 + (i / 2) * 18, msg, colours[i]);
     }
     if (t.ir.have_pair) {
@@ -399,8 +446,49 @@ static Canvas render(const Tracking &t, bool mirror, int devices, uint64_t now)
     c.text(24, 518, msg, grey);
     c.text(24, 546, "Q/Esc/Home: exit   N/Tab: next remote   R: reset   M: mirror");
     c.text(24, 570, "Raw camera points | No aim filter | Sensitivity unchanged", grey);
+}
+
+static Canvas render(const Tracking &t, bool mirror, int devices, uint64_t now)
+{
+    Canvas c;
+    draw_grid(c);
+    draw_points(c, t, mirror);
+    draw_details(c, t, mirror, devices, now);
     return c;
 }
+
+struct Renderer {
+    Canvas canvas, background;
+    uint64_t next_details = 0;
+    bool initialized = false, last_mirror = false;
+    int last_devices = 0;
+    std::string last_path;
+    Renderer() { draw_grid(background); }
+    void show(Framebuffer &fb, const Tracking &t, bool mirror, int devices, uint64_t now) {
+        // Reuse both canvases; restore only the centre before drawing the latest
+        // points. No full-screen allocation/clear/copy in the 60 Hz path.
+        for (unsigned y = plot_top; y < plot_bottom; ++y)
+            memcpy(&canvas.pixels[y * W + plot_left], &background.pixels[y * W + plot_left],
+                (plot_right - plot_left) * sizeof(uint32_t));
+        draw_points(canvas, t, mirror);
+        if (!initialized) {
+            draw_details(canvas, t, mirror, devices, now);
+            fb.show(canvas);
+        } else {
+            // The centre always reaches the framebuffer before slower text.
+            fb.show(canvas, plot_left, plot_top, plot_right, plot_bottom);
+        }
+        if (!initialized || now >= next_details || mirror != last_mirror ||
+            devices != last_devices || t.selected.path != last_path) {
+            draw_details(canvas, t, mirror, devices, now);
+            fb.show(canvas, 0, 0, W, plot_top);
+            fb.show(canvas, 0, plot_bottom, W, H);
+            next_details = now + 100; // Text and numeric readouts: 10 Hz.
+            last_mirror = mirror; last_devices = devices; last_path = t.selected.path;
+        }
+        initialized = true;
+    }
+};
 
 int main(int argc, char **argv)
 {
@@ -443,7 +531,10 @@ int main(int argc, char **argv)
         Terminal terminal;
         Framebuffer fb;
         if (!headless) { terminal.setup(); fb.open_display(); }
-        uint64_t start = milliseconds(), next_scan = 0, next_frame = 0;
+        uint64_t start = milliseconds(), next_scan = 0;
+        FrameClock frame_clock;
+        frame_clock.next = microseconds();
+        Renderer renderer;
         int device_count = demo ? 1 : 0;
         bool next_device = false;
         Keyboard keyboard;
@@ -471,7 +562,11 @@ int main(int argc, char **argv)
                 next_scan = now + 1000; next_device = false;
             }
             pollfd fds[] = {{t.fd, POLLIN, 0}, {headless ? -1 : 0, POLLIN, 0}, {t.buttons, POLLIN, 0}};
-            if (poll(fds, 3, 10) < 0 && errno != EINTR) fail("poll");
+            uint64_t current_us = microseconds();
+            uint64_t wait_us = headless ? 10000 : std::min<uint64_t>(10000,
+                frame_clock.next > current_us ? frame_clock.next - current_us : 0);
+            timespec timeout = {0, static_cast<long>(wait_us * 1000)};
+            if (ppoll(fds, 3, &timeout, nullptr) < 0 && errno != EINTR) fail("poll");
             if (fds[0].revents & (POLLERR | POLLHUP | POLLNVAL)) t.disconnect();
             else if (!demo) t.read_events();
             if (fds[1].revents & POLLIN) {
@@ -480,7 +575,10 @@ int main(int argc, char **argv)
             }
             // Wait briefly for following bytes before recognizing a lone ESC.
             command(keyboard.expire(milliseconds()));
-            if (!headless && now >= next_frame) { fb.show(render(t, mirror, device_count, now)); next_frame = now + 33; }
+            if (!headless && microseconds() >= frame_clock.next) {
+                renderer.show(fb, t, mirror, device_count, milliseconds());
+                frame_clock.advance(microseconds());
+            }
         }
         if (headless) {
             printf("Device: %s [%s], reports=%llu, pair=%s\n", t.selected.path.c_str(), t.selected.uniq.c_str(),

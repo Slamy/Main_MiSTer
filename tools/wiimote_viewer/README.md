@@ -11,6 +11,10 @@ code used in MiSTer. A cross marks its midpoint. Rotation uses the matching
 accelerometer when available. Coordinates are raw camera coordinates, not
 calibrated screen coordinates. No aim filter or gyro prediction is applied.
 
+The tracking plot targets 60 frames per second. Numeric readouts and status
+text refresh at 10 Hz so the moving points take priority. Mirroring and device
+selection update the relevant text immediately.
+
 - **Q**, **Escape**, or Wiimote **Home**: exit.
 - **N** or **Tab**: select the next connected Wiimote.
 - **R**: reset pair tracking.
