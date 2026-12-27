@@ -312,6 +312,7 @@ struct Tracking {
     bool capture_buttons = false;
     GyroAnalysis gyro;
     uint64_t next_gyro = 0;
+    uint64_t gravity_poll_time = 0;
     std::string gyro_name, report_message;
     bool gyro_view = false;
     bool dropping = false;
@@ -322,13 +323,15 @@ struct Tracking {
         for (int *p : {&fd, &accel, &buttons, &gyro_fd}) { if (*p >= 0) close(*p); *p = -1; }
         ir.reset(); dropping = false; reports = last_report = 0;
         gyro.reset(); next_gyro = 0; gyro_name.clear(); report_message.clear();
+        gravity_poll_time = 0;
     }
     void gravity() {
         if (accel < 0 || ir.orientation_resolved) return;
+        gravity_poll_time = microseconds();
         ir.gravity_valid = false;
         input_absinfo a[3] = {};
-        for (int i = 0; i < 3; ++i) if (ioctl(accel, EVIOCGABS(ABS_RX + i), &a[i])) return;
-        ir.set_gravity(a[0].value, a[1].value, a[2].value);
+        for (int i = 0; i < 3; ++i) if (ioctl(accel, EVIOCGABS(ABS_RX + i), &a[i])) { ir.clear_gravity(); return; }
+        ir.set_gravity(a[0].value, a[1].value, a[2].value, gravity_poll_time);
     }
     void resolve() {
         gravity();
@@ -398,6 +401,12 @@ struct Tracking {
             }
         }
         gyro.sample(raw, have_acceleration ? acceleration : nullptr, ir.have_pair ? ir.previous : nullptr, now);
+    }
+    void poll_gravity(uint64_t now) {
+        if (accel < 0 || !ir.have_pair || ir.orientation_resolved || ir.changed ||
+            now < gravity_poll_time || now - gravity_poll_time < 8000) return;
+        gravity();
+        if (ir.gravity_valid) { int x,y; ir.changed = true; ir.report(x,y); }
     }
     void save_report(const char *directory = "/media/fat/Scripts") {
         if (selected.uniq.empty()) { report_message = "No remote selected; nothing saved"; return; }
@@ -722,6 +731,7 @@ int main(int argc, char **argv)
             if (ppoll(fds, 3, &timeout, nullptr) < 0 && errno != EINTR) fail("poll");
             if (fds[0].revents & (POLLERR | POLLHUP | POLLNVAL)) t.disconnect();
             else if (!demo) t.read_events();
+            if (!demo) t.poll_gravity(microseconds());
             if (!demo) t.poll_gyro(microseconds());
             if (fds[1].revents & POLLIN) {
                 unsigned char key;
