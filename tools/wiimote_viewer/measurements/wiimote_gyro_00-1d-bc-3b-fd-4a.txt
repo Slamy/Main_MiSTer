@@ -1,0 +1,14 @@
+Wiimote gyro analysis (diagnostic only; no Main settings changed)
+Remote: 00:1d:bc:3b:fd:4a
+Product: 057e:0306
+Sensor: Nintendo Wii Remote Motion Plus
+Zero ready: yes
+Nominal evdev units/(deg/s): 167.563636364
+Main camera focal length: 1280 pixels
+RX/yaw: raw=1710 zero=1708.895 nominal_deg_s=0.007 gain=+1.168764 correlation=+0.992386 positive=17 negative=19 status=consistent estimate
+RY/roll: raw=1611 zero=1397.368 nominal_deg_s=1.275 gain=+0.997765 correlation=+0.937215 positive=36 negative=47 status=insufficient/inconsistent evidence
+RZ/pitch: raw=-8622 zero=-8555.211 nominal_deg_s=-0.399 gain=+1.180505 correlation=+0.987419 positive=11 negative=28 status=consistent estimate
+Accepted windows: 158
+Rejected windows: 2341
+Multiply Main's current gyro axis contribution by signed gain. Negative means reverse relative to Main.
+These are IR-derived relative estimates, not factory sensitivities. Camera optics, timing and translation can bias them. Repeat rotations in both directions while keeping the wrist in place.
