@@ -60,8 +60,13 @@ pixels, matching Main) can affect gains. A consistent fit is evidence of agreeme
 under the tested movements, not proof of correct factory calibration. The viewer
 does not apply these estimates to Main or alter saved aiming calibration.
 
-This program reads input without grabbing devices, changing calibration, or
-changing camera sensitivity. The Scripts menu handles display/input switching;
+During graphical operation the viewer exclusively captures the selected
+Wiimote's button node. A/B are ignored, and Home exits. This prevents Main from
+translating the controller's Back button into a keyboard Escape that would close
+the viewer. The capture is released on exit, disconnect or device selection.
+Keyboard Q/Escape still exit normally. Headless checks do not capture buttons.
+No saved calibration or camera sensitivity is changed.
+The Scripts menu handles display/input switching;
 the viewer restores terminal mode and framebuffer contents on normal exit and
 handled termination signals. Do not start it over SSH while playing a core:
 MiSTer's input grab would prevent live event delivery. `--probe` and `--headless`

@@ -309,6 +309,7 @@ struct Tracking {
     wiimote_ir_state ir;
     Node selected;
     int fd = -1, accel = -1, buttons = -1, gyro_fd = -1;
+    bool capture_buttons = false;
     GyroAnalysis gyro;
     uint64_t next_gyro = 0;
     std::string gyro_name, report_message;
@@ -364,8 +365,16 @@ struct Tracking {
             if (selected.uniq.empty() || other.uniq != selected.uniq) continue;
             if (other.name.find("Accelerometer") != std::string::npos && accel < 0)
                 accel = open(other.path.c_str(), O_RDONLY | O_NONBLOCK | O_CLOEXEC);
-            if (other.name == "Nintendo Wii Remote" && buttons < 0)
+            if (other.name == "Nintendo Wii Remote" && buttons < 0) {
                 buttons = open(other.path.c_str(), O_RDONLY | O_NONBLOCK | O_CLOEXEC);
+                if (buttons >= 0 && capture_buttons) {
+                    // Main maps controller Back to a virtual keyboard Escape
+                    // on the Linux console. Consume this remote's buttons here
+                    // so A/B cannot accidentally reach the terminal as "quit".
+                    // Closing this fd restores normal routing automatically.
+                    if (ioctl(buttons, EVIOCGRAB, 1)) fail("capture Wiimote buttons (launch from Scripts)");
+                }
+            }
             if (other.name.find("Motion Plus") != std::string::npos && gyro_fd < 0) {
                 gyro_fd = open(other.path.c_str(), O_RDONLY | O_NONBLOCK | O_CLOEXEC);
                 if (gyro_fd >= 0) { gyro_name = other.name; gyro.reset(); next_gyro = 0; }
@@ -427,7 +436,10 @@ struct Tracking {
             } else if (!dropping && e.type == EV_ABS) ir.update(e.code, e.value);
         }
         while (buttons >= 0 && read(buttons, &e, sizeof(e)) == sizeof(e))
-            if (e.type == EV_KEY && e.value == 1 && (e.code == BTN_MODE || e.code == KEY_HOME)) stopping = 1;
+            handle_button(e);
+    }
+    void handle_button(const input_event &event) {
+        if (event.type == EV_KEY && event.value == 1 && (event.code == BTN_MODE || event.code == KEY_HOME)) stopping = 1;
     }
 };
 
@@ -643,6 +655,7 @@ int main(int argc, char **argv)
         }
         Tracking t;
         t.gyro_view = gyro_view;
+        t.capture_buttons = !headless && !demo;
         if (demo) {
             t.selected = {"synthetic points", "Demo", "DEMO"};
             t.ir.update(ABS_HAT0X, 300); t.ir.update(ABS_HAT0Y, 330);

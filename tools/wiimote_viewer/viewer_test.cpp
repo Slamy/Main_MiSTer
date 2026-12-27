@@ -56,6 +56,16 @@ static void check_framebuffer(unsigned w, unsigned h, unsigned bits, bool swap)
 
     Renderer renderer;
     Tracking tracking;
+    input_event button = {};
+    button.type = EV_KEY; button.value = 1;
+    for (unsigned code : {BTN_A, BTN_B, BTN_1, BTN_2, KEY_ENTER, KEY_ESC}) {
+        button.code = code; tracking.handle_button(button); assert(!stopping);
+    }
+    button.code = BTN_MODE; button.value = 0;
+    tracking.handle_button(button); assert(!stopping);
+    button.value = 2; tracking.handle_button(button); assert(!stopping);
+    button.value = 1; tracking.handle_button(button); assert(stopping); stopping = 0;
+    button.code = KEY_HOME; tracking.handle_button(button); assert(stopping); stopping = 0;
     std::vector<uint32_t> last_details;
     for (unsigned frame = 0; frame < 8; ++frame) {
         uint64_t now = frame * 16;
