@@ -1,6 +1,5 @@
-// Native test of sensor registration and the optional 0330 build experiment.
-// Compile with -ffunction-sections -fdata-sections -Wl,--gc-sections, once with
-// -DWIIMOTE_GYRO_TEST_0330 and once without it.
+// Native test of sensor registration and the measured 0330 direction profile.
+// Compile with -ffunction-sections -fdata-sections -Wl,--gc-sections.
 #include "../wiimote_gyro.cpp"
 #include <assert.h>
 #include <stdarg.h>
@@ -33,11 +32,7 @@ int main()
 {
     cfg.wiimote_gyro = 1;
     assert(registered_direction(0x057e, 0x0306) == 1);
-#ifdef WIIMOTE_GYRO_TEST_0330
     assert(registered_direction(0x057e, 0x0330) == -1);
-#else
-    assert(registered_direction(0x057e, 0x0330) == 1);
-#endif
     assert(registered_direction(0x1234, 0x0330) == 1);
     assert(registered_direction(0x057e, 0x0330, false) == 1);
 
