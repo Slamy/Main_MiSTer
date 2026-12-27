@@ -2,6 +2,7 @@
 #include "viewer.cpp"
 #undef main
 #include <cassert>
+#include "gyro_analysis_test.h"
 
 static void check_framebuffer(unsigned w, unsigned h, unsigned bits, bool swap)
 {
@@ -63,6 +64,13 @@ static void check_framebuffer(unsigned w, unsigned h, unsigned bits, bool swap)
         tracking.ir.point[1][0] = 1023 - frame * 146; tracking.ir.point[1][1] = 767 - frame * 100;
         if (frame == 2) tracking.ir.point[1][1] = 1023;
         tracking.ir.changed = true; tracking.resolve();
+        tracking.gyro_view = frame >= 3 && frame < 7;
+        tracking.gyro.fresh = tracking.gyro.have_pair = tracking.gyro.calibration.ready = true;
+        tracking.gyro.overlay_valid = true;
+        for (int a = 0; a < 3; ++a) tracking.gyro.rate[a] = (frame % 2 ? -1 : 1) * (a + 1) * 10;
+        for (int i = 0; i < 2; ++i) for (int a = 0; a < 2; ++a) tracking.gyro.latest_pair[i][a] = tracking.ir.previous[i][a];
+        tracking.gyro.overlay_pair = tracking.gyro.latest_pair;
+        tracking.gyro.overlay_pair[0][0] += 12;
         bool mirror = frame >= 4;
         renderer.show(fb, tracking, mirror, 1, now);
         Canvas reference = render(tracking, mirror, 1, now);
@@ -78,6 +86,7 @@ static void check_framebuffer(unsigned w, unsigned h, unsigned bits, bool swap)
 
 int main()
 {
+    check_gyro_analysis();
     FrameClock clock;
     for (int i = 0; i < 600; ++i) clock.advance(clock.next);
     assert(clock.next == 10000000 && clock.fraction == 0);
@@ -107,6 +116,9 @@ int main()
     assert(keyboard.feed(3, 902) == Keyboard::QUIT); // Ctrl+C in raw mode.
     assert(keyboard.feed('n', 903) == Keyboard::NEXT);
     assert(keyboard.feed('r', 904) == Keyboard::RESET);
+    assert(keyboard.feed('g', 905) == Keyboard::GYRO);
+    assert(keyboard.feed('c', 906) == Keyboard::CALIBRATE);
+    assert(keyboard.feed('s', 907) == Keyboard::SAVE);
     for (auto size : {std::pair<unsigned, unsigned>{1920, 1080}, {640, 240}, {803, 607}, {320, 240}})
         for (unsigned bits : {16, 32}) for (bool swap : {false, true})
             check_framebuffer(size.first, size.second, bits, swap);

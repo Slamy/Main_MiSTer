@@ -1,5 +1,6 @@
 // Standalone diagnostic: reuse MiSTer's pair selection without its input stack.
 #include "../../wiimote_ir.h"
+#include "gyro_analysis.h"
 #include "font.h"
 #include <linux/fb.h>
 #include <linux/kd.h>
@@ -203,7 +204,7 @@ struct Framebuffer {
 };
 
 struct Keyboard {
-    enum Command { NONE = 0, QUIT = 1, NEXT = 2, MIRROR = 4, RESET = 8 };
+    enum Command { NONE = 0, QUIT = 1, NEXT = 2, MIRROR = 4, RESET = 8, GYRO = 16, CALIBRATE = 32, SAVE = 64 };
     enum State { TEXT, ESCAPE, CSI, SS3, LINUX_FUNCTION } state = TEXT;
     uint64_t deadline = 0;
     unsigned sequence_length = 0;
@@ -229,6 +230,9 @@ struct Keyboard {
         if (key == 'n' || key == 'N' || key == '\t') return NEXT;
         if (key == 'm' || key == 'M') return MIRROR;
         if (key == 'r' || key == 'R') return RESET;
+        if (key == 'g' || key == 'G') return GYRO;
+        if (key == 'c' || key == 'C') return CALIBRATE;
+        if (key == 's' || key == 'S') return SAVE;
         return NONE;
     }
     Command expire(uint64_t now) {
@@ -266,7 +270,7 @@ struct Terminal {
     }
 };
 
-struct Node { std::string path, name, uniq; };
+struct Node { std::string path, name, uniq; unsigned product = 0; };
 static std::vector<Node> scan()
 {
     std::vector<Node> nodes;
@@ -292,7 +296,7 @@ static std::vector<Node> scan()
         ioctl(fd, EVIOCGUNIQ(sizeof(uniq)), uniq);
         ioctl(fd, EVIOCGID, &id);
         if (id.vendor == 0x057e && (id.product == 0x0306 || id.product == 0x0330))
-            nodes.push_back({path, name, uniq});
+            nodes.push_back({path, name, uniq, id.product});
         close(fd);
     }
     closedir(dir);
@@ -304,14 +308,19 @@ static bool is_ir(const Node &n) { return n.name.find(" IR") != std::string::npo
 struct Tracking {
     wiimote_ir_state ir;
     Node selected;
-    int fd = -1, accel = -1, buttons = -1;
+    int fd = -1, accel = -1, buttons = -1, gyro_fd = -1;
+    GyroAnalysis gyro;
+    uint64_t next_gyro = 0;
+    std::string gyro_name, report_message;
+    bool gyro_view = false;
     bool dropping = false;
     uint64_t reports = 0, last_report = 0;
     Tracking() { ir.reset(); }
     ~Tracking() { disconnect(); }
     void disconnect() {
-        for (int *p : {&fd, &accel, &buttons}) { if (*p >= 0) close(*p); *p = -1; }
+        for (int *p : {&fd, &accel, &buttons, &gyro_fd}) { if (*p >= 0) close(*p); *p = -1; }
         ir.reset(); dropping = false; reports = last_report = 0;
+        gyro.reset(); next_gyro = 0; gyro_name.clear(); report_message.clear();
     }
     void gravity() {
         if (accel < 0 || ir.orientation_resolved) return;
@@ -346,15 +355,62 @@ struct Tracking {
         input_absinfo x = {}, y = {};
         if (ioctl(fd, EVIOCGABS(ABS_HAT0X), &x) || x.maximum != 1023 ||
             ioctl(fd, EVIOCGABS(ABS_HAT0Y), &y) || y.maximum != 767) { disconnect(); return; }
+        attach_sensors(nodes);
+        if (!snapshot()) disconnect();
+    }
+    void attach_sensors(const std::vector<Node> &nodes) {
         for (const auto &other : nodes) {
             // Never combine sensors belonging to different remotes.
-            if (n.uniq.empty() || other.uniq != n.uniq) continue;
+            if (selected.uniq.empty() || other.uniq != selected.uniq) continue;
             if (other.name.find("Accelerometer") != std::string::npos && accel < 0)
                 accel = open(other.path.c_str(), O_RDONLY | O_NONBLOCK | O_CLOEXEC);
             if (other.name == "Nintendo Wii Remote" && buttons < 0)
                 buttons = open(other.path.c_str(), O_RDONLY | O_NONBLOCK | O_CLOEXEC);
+            if (other.name.find("Motion Plus") != std::string::npos && gyro_fd < 0) {
+                gyro_fd = open(other.path.c_str(), O_RDONLY | O_NONBLOCK | O_CLOEXEC);
+                if (gyro_fd >= 0) { gyro_name = other.name; gyro.reset(); next_gyro = 0; }
+            }
         }
-        if (!snapshot()) disconnect();
+    }
+    void poll_gyro(uint64_t now) {
+        if (gyro_fd < 0 || now < next_gyro) return;
+        next_gyro = now + 8000;
+        int raw[3], acceleration[3];
+        bool have_acceleration = accel >= 0;
+        for (int a = 0; a < 3; ++a) {
+            input_absinfo info = {};
+            if (ioctl(gyro_fd, EVIOCGABS(ABS_RX + a), &info)) {
+                close(gyro_fd); gyro_fd = -1; gyro.fresh = false; gyro.break_window(); return;
+            }
+            raw[a] = info.value;
+            if (have_acceleration) {
+                if (ioctl(accel, EVIOCGABS(ABS_RX + a), &info)) have_acceleration = false;
+                else acceleration[a] = info.value;
+            }
+        }
+        gyro.sample(raw, have_acceleration ? acceleration : nullptr, ir.have_pair ? ir.previous : nullptr, now);
+    }
+    void save_report(const char *directory = "/media/fat/Scripts") {
+        if (selected.uniq.empty()) { report_message = "No remote selected; nothing saved"; return; }
+        std::string id = selected.uniq;
+        for (char &ch : id) if (!((ch >= '0' && ch <= '9') || (ch >= 'a' && ch <= 'f') || (ch >= 'A' && ch <= 'F'))) ch = '-';
+        std::string path = std::string(directory) + "/wiimote_gyro_" + id + ".txt";
+        FILE *out = fopen(path.c_str(), "w");
+        if (!out) { report_message = std::string("Save failed: ") + strerror(errno); return; }
+        fprintf(out, "Wiimote gyro analysis (diagnostic only; no Main settings changed)\nRemote: %s\nProduct: 057e:%04x\nSensor: %s\nZero ready: %s\n",
+            selected.uniq.c_str(), selected.product, gyro_name.c_str(), gyro.calibration.ready ? "yes" : "no");
+        fprintf(out, "Nominal evdev units/(deg/s): %.9f\nMain camera focal length: 1280 pixels\n", GyroAnalysis::units);
+        for (int a = 0; a < 3; ++a) {
+            const auto &fit = gyro.fit[a];
+            fprintf(out, "%s: raw=%d zero=%.3f nominal_deg_s=%.3f gain=%+.6f correlation=%+.6f positive=%u negative=%u status=%s\n",
+                a == 0 ? "RX/yaw" : a == 1 ? "RY/roll" : "RZ/pitch", gyro.raw[a], gyro.calibration.bias[a], gyro.rate[a],
+                fit.gain(), fit.correlation(), fit.positive, fit.negative, fit.consistent() ? "consistent estimate" : "insufficient/inconsistent evidence");
+        }
+        fprintf(out, "Accepted windows: %u\nRejected windows: %u\nMultiply Main's current gyro axis contribution by signed gain. Negative means reverse relative to Main.\n",
+            gyro.accepted, gyro.rejected);
+        fprintf(out, "These are IR-derived relative estimates, not factory sensitivities. Camera optics, timing and translation can bias them. Repeat rotations in both directions while keeping the wrist in place.\n");
+        bool failed = ferror(out); if (fclose(out)) failed = true;
+        report_message = failed ? "Report write failed" : "Saved: " + path;
     }
     void read_events() {
         input_event e;
@@ -379,6 +435,51 @@ static constexpr int px = 180, py = 102, pw = 440, ph = 330;
 // Include marker/cross overhangs while leaving the axis labels outside.
 static constexpr unsigned plot_left = px - 8, plot_top = py - 8;
 static constexpr unsigned plot_right = px + pw + 8, plot_bottom = py + ph + 8;
+static constexpr uint32_t gyro_colour = 0xffd166, ir_colour = 0x68baff;
+
+static void draw_arrow(Canvas &c, int x, int y, int xx, int yy, uint32_t colour) {
+    c.line(x, y, xx, yy, colour);
+    double length = hypot(xx - x, yy - y);
+    if (length < 3) return;
+    double dx = (xx - x) / length, dy = (yy - y) / length;
+    c.line(xx, yy, int(xx - 7*dx + 4*dy), int(yy - 7*dy - 4*dx), colour);
+    c.line(xx, yy, int(xx - 7*dx - 4*dy), int(yy - 7*dy + 4*dx), colour);
+}
+
+static void draw_gyro(Canvas &c, const Tracking &t, bool mirror) {
+    if (!t.gyro_view) return;
+    c.text(24, 140, "GYRO deg/s", gyro_colour);
+    if (!t.gyro.fresh) { c.text(24, 160, "NOT AVAILABLE", grey); return; }
+    for (int a = 0; a < 3; ++a) {
+        int y = 172 + a * 48;
+        char text[32];
+        snprintf(text, sizeof(text), "%s %+6.1f", a == 0 ? "RX" : a == 1 ? "RY" : "RZ", t.gyro.rate[a]);
+        c.text(24, y, text, colours[a]);
+        c.line(24, y + 22, 152, y + 22, grey);
+        c.line(88, y + 17, 88, y + 27, grey);
+        int dx = int(std::max(-60.0, std::min(60.0, t.gyro.rate[a])));
+        if (dx) draw_arrow(c, 88, y + 22, 88 + dx, y + 22, colours[a]);
+    }
+    c.text(24, 328, "YELLOW: gyro", gyro_colour);
+    c.text(24, 344, "1s IR anchor", gyro_colour);
+    c.text(24, 368, "BLUE: IR move", ir_colour);
+    if (!t.gyro.calibration.ready || !t.gyro.overlay_valid) return;
+    const auto &predicted = t.gyro.overlay_pair;
+    auto sx = [=](double x) { return px + int((mirror ? 1023 - std::max(0.0, std::min(1023.0, x)) :
+        std::max(0.0, std::min(1023.0, x))) * (pw - 1) / 1023); };
+    auto sy = [=](double y) { return py + int(std::max(0.0, std::min(767.0, y)) * (ph - 1) / 767); };
+    c.line(sx(predicted[0][0]), sy(predicted[0][1]), sx(predicted[1][0]), sy(predicted[1][1]), gyro_colour);
+    for (const auto &p : predicted) {
+        int x = sx(p[0]), y = sy(p[1]);
+        c.line(x-4, y-4, x+4, y+4, gyro_colour); c.line(x-4, y+4, x+4, y-4, gyro_colour);
+    }
+    double mx = (t.gyro.latest_pair[0][0] + t.gyro.latest_pair[1][0]) * 0.5;
+    double my = (t.gyro.latest_pair[0][1] + t.gyro.latest_pair[1][1]) * 0.5;
+    draw_arrow(c, sx(mx), sy(my), sx((predicted[0][0]+predicted[1][0])*0.5),
+        sy((predicted[0][1]+predicted[1][1])*0.5), gyro_colour);
+    if (t.gyro.have_ir_delta)
+        draw_arrow(c, sx(mx), sy(my), sx(mx+t.gyro.ir_delta[0]), sy(my+t.gyro.ir_delta[1]), ir_colour);
+}
 
 static void draw_grid(Canvas &c)
 {
@@ -427,6 +528,20 @@ static void draw_details(Canvas &c, const Tracking &t, bool mirror, int devices,
     c.text(px, py - 16, mirror ? "X: 1023" : "X: 0", grey);
     c.text(px + pw - 64, py - 16, mirror ? "X: 0" : "X: 1023", grey);
     c.text(24, py, "Y: 0", grey); c.text(24, py + ph - 8, "Y: 767", grey);
+    if (t.gyro_view) {
+        for (int a = 0; a < 3; ++a) {
+            const auto &fit = t.gyro.fit[a];
+            snprintf(msg, sizeof(msg), "%s gain=%+6.2f corr=%+5.2f n=%3u/%3u %s",
+                a == 0 ? "RX yaw  " : a == 1 ? "RY roll " : "RZ pitch", fit.gain(), fit.correlation(),
+                fit.positive, fit.negative, fit.consistent() ? "CONSISTENT" : "LEARNING");
+            c.text(24, 450 + a * 18, msg, colours[a]);
+        }
+        c.text(24, 510, t.gyro.fresh ? t.gyro.status : "No MotionPlus sensor detected / sample read failed", gyro_colour);
+        c.text(24, 528, "Then rotate yaw, pitch, roll separately BOTH ways; do not slide.", grey);
+        c.text(24, 548, "G: IR view  C: zero+reset  S: save report  M: mirror  Q/Esc: exit");
+        c.text(24, 570, t.report_message.empty() ? "Gain multiplies Main; negative = reverse. Approximate, not factory data." : t.report_message, grey);
+        return;
+    }
     for (int i = 0; i < 4; ++i) {
         const auto &p = t.ir.point[i];
         if (wiimote_ir_state::visible(p))
@@ -444,8 +559,8 @@ static void draw_details(Canvas &c, const Tracking &t, bool mirror, int devices,
     snprintf(msg, sizeof(msg), "Reports: %llu  Gravity: %s  %s", static_cast<unsigned long long>(t.reports),
         t.accel >= 0 ? "available" : "unavailable", t.last_report && now - t.last_report < 2000 ? "Coordinates updating" : "No recent coordinate changes");
     c.text(24, 518, msg, grey);
-    c.text(24, 546, "Q/Esc/Home: exit   N/Tab: next remote   R: reset   M: mirror");
-    c.text(24, 570, "Raw camera points | No aim filter | Sensitivity unchanged", grey);
+    c.text(24, 546, "Q/Esc/Home: exit  N/Tab: next  R: reset  M: mirror  G: gyro");
+    c.text(24, 570, t.report_message.empty() ? "Raw camera points | No aim filter | Sensitivity unchanged" : t.report_message, grey);
 }
 
 static Canvas render(const Tracking &t, bool mirror, int devices, uint64_t now)
@@ -453,6 +568,7 @@ static Canvas render(const Tracking &t, bool mirror, int devices, uint64_t now)
     Canvas c;
     draw_grid(c);
     draw_points(c, t, mirror);
+    draw_gyro(c, t, mirror);
     draw_details(c, t, mirror, devices, now);
     return c;
 }
@@ -460,9 +576,10 @@ static Canvas render(const Tracking &t, bool mirror, int devices, uint64_t now)
 struct Renderer {
     Canvas canvas, background;
     uint64_t next_details = 0;
-    bool initialized = false, last_mirror = false;
+    bool initialized = false, last_mirror = false, last_gyro_view = false;
     int last_devices = 0;
     std::string last_path;
+    std::string last_message;
     Renderer() { draw_grid(background); }
     void show(Framebuffer &fb, const Tracking &t, bool mirror, int devices, uint64_t now) {
         // Reuse both canvases; restore only the centre before drawing the latest
@@ -470,21 +587,27 @@ struct Renderer {
         for (unsigned y = plot_top; y < plot_bottom; ++y)
             memcpy(&canvas.pixels[y * W + plot_left], &background.pixels[y * W + plot_left],
                 (plot_right - plot_left) * sizeof(uint32_t));
+        bool update_panel = t.gyro_view || last_gyro_view;
+        if (update_panel) canvas.rect(24, 136, 136, 248, bg);
         draw_points(canvas, t, mirror);
+        draw_gyro(canvas, t, mirror);
         if (!initialized) {
             draw_details(canvas, t, mirror, devices, now);
             fb.show(canvas);
         } else {
             // The centre always reaches the framebuffer before slower text.
             fb.show(canvas, plot_left, plot_top, plot_right, plot_bottom);
+            if (update_panel) fb.show(canvas, 24, 136, 160, 384);
         }
         if (!initialized || now >= next_details || mirror != last_mirror ||
-            devices != last_devices || t.selected.path != last_path) {
+            devices != last_devices || t.selected.path != last_path || t.gyro_view != last_gyro_view ||
+            t.report_message != last_message) {
             draw_details(canvas, t, mirror, devices, now);
             fb.show(canvas, 0, 0, W, plot_top);
             fb.show(canvas, 0, plot_bottom, W, H);
             next_details = now + 100; // Text and numeric readouts: 10 Hz.
             last_mirror = mirror; last_devices = devices; last_path = t.selected.path;
+            last_gyro_view = t.gyro_view; last_message = t.report_message;
         }
         initialized = true;
     }
@@ -493,7 +616,7 @@ struct Renderer {
 int main(int argc, char **argv)
 {
     try {
-        bool probe = false, headless = false, demo = false, mirror = false;
+        bool probe = false, headless = false, demo = false, mirror = false, gyro_view = false;
         const char *snapshot = nullptr;
         double seconds = 0;
         for (int i = 1; i < argc; ++i) {
@@ -501,22 +624,25 @@ int main(int argc, char **argv)
             if (a == "--probe") probe = true;
             else if (a == "--headless") headless = true;
             else if (a == "--demo") demo = true;
+            else if (a == "--gyro") gyro_view = true;
             else if (a == "--snapshot" && i + 1 < argc) snapshot = argv[++i];
             else if (a == "--seconds" && i + 1 < argc) {
                 char *end = nullptr;
                 seconds = strtod(argv[++i], &end);
                 if (*end || !std::isfinite(seconds) || seconds <= 0 || seconds > 86400) throw std::runtime_error("Invalid --seconds value");
             } else {
-                printf("Usage: %s [--probe | --headless | --demo] [--seconds N] [--snapshot FILE]\n", argv[0]);
+                printf("Usage: %s [--probe | --headless | --demo] [--gyro] [--seconds N] [--snapshot FILE]\n", argv[0]);
                 return a == "--help" ? 0 : 1;
             }
         }
         if (snapshot && !demo) throw std::runtime_error("--snapshot requires --demo");
         if (probe) {
-            for (const auto &n : scan()) if (is_ir(n)) printf("IR: %s %s [%s]\n", n.path.c_str(), n.name.c_str(), n.uniq.c_str());
+            for (const auto &n : scan()) printf("%s: %s %s [%s] pid=%04x\n", is_ir(n) ? "IR" : "Sensor",
+                n.path.c_str(), n.name.c_str(), n.uniq.c_str(), n.product);
             Framebuffer f; f.open_display(true); return 0;
         }
         Tracking t;
+        t.gyro_view = gyro_view;
         if (demo) {
             t.selected = {"synthetic points", "Demo", "DEMO"};
             t.ir.update(ABS_HAT0X, 300); t.ir.update(ABS_HAT0Y, 330);
@@ -524,6 +650,13 @@ int main(int argc, char **argv)
             t.resolve();
             // Add an extra light after acquiring the pair to exercise continuity.
             t.ir.update(ABS_HAT2X, 900); t.ir.update(ABS_HAT2Y, 100); t.resolve();
+            t.gyro_name = "DEMO synthetic MotionPlus";
+            t.gyro.fresh = t.gyro.calibration.ready = t.gyro.have_pair = true;
+            t.gyro.overlay_valid = true;
+            t.gyro.rate[0] = -24; t.gyro.rate[1] = 12;
+            for (int i = 0; i < 2; ++i) for (int a = 0; a < 2; ++a) t.gyro.latest_pair[i][a] = t.ir.previous[i][a];
+            t.gyro.overlay_pair = t.gyro.latest_pair;
+            t.gyro.status = "DEMO synthetic rates; not a measurement";
             if (snapshot) { render(t, mirror, 1, milliseconds()).save(snapshot); return 0; }
         }
         signal(SIGINT, stop); signal(SIGTERM, stop); signal(SIGHUP, stop);
@@ -542,7 +675,13 @@ int main(int argc, char **argv)
             if (key == Keyboard::QUIT) stopping = 1;
             if (key == Keyboard::NEXT) next_device = true;
             if (key == Keyboard::MIRROR) mirror = !mirror;
-            if (key == Keyboard::RESET) { t.ir.tracking_lost(); t.ir.changed = true; t.resolve(); }
+            if (key == Keyboard::RESET) {
+                t.ir.tracking_lost(); t.ir.changed = true; t.resolve();
+                t.gyro.break_window(); t.gyro.overlay_valid = false;
+            }
+            if (key == Keyboard::GYRO) t.gyro_view = !t.gyro_view;
+            if (key == Keyboard::CALIBRATE) { t.gyro.reset(); t.next_gyro = 0; t.report_message.clear(); }
+            if (key == Keyboard::SAVE) t.save_report();
         };
         while (!stopping) {
             uint64_t now = milliseconds();
@@ -558,17 +697,19 @@ int main(int argc, char **argv)
                     if (next_device) for (size_t j = 0; j < remotes.size(); ++j)
                         if (remotes[j].path == t.selected.path) chosen = (j + 1) % remotes.size();
                     t.connect(remotes[chosen], nodes);
-                }
+                } else if (t.fd >= 0) t.attach_sensors(nodes);
                 next_scan = now + 1000; next_device = false;
             }
             pollfd fds[] = {{t.fd, POLLIN, 0}, {headless ? -1 : 0, POLLIN, 0}, {t.buttons, POLLIN, 0}};
             uint64_t current_us = microseconds();
             uint64_t wait_us = headless ? 10000 : std::min<uint64_t>(10000,
                 frame_clock.next > current_us ? frame_clock.next - current_us : 0);
+            if (t.gyro_fd >= 0) wait_us = std::min(wait_us, t.next_gyro > current_us ? t.next_gyro - current_us : 0);
             timespec timeout = {0, static_cast<long>(wait_us * 1000)};
             if (ppoll(fds, 3, &timeout, nullptr) < 0 && errno != EINTR) fail("poll");
             if (fds[0].revents & (POLLERR | POLLHUP | POLLNVAL)) t.disconnect();
             else if (!demo) t.read_events();
+            if (!demo) t.poll_gyro(microseconds());
             if (fds[1].revents & POLLIN) {
                 unsigned char key;
                 while (read(0, &key, 1) == 1) command(keyboard.feed(key, milliseconds()));
@@ -585,6 +726,9 @@ int main(int argc, char **argv)
                 static_cast<unsigned long long>(t.reports), t.ir.have_pair ? "yes" : "no");
             for (int i = 0; i < 4; ++i) printf("Point %d: %d,%d %s\n", i + 1, t.ir.point[i][0], t.ir.point[i][1],
                 wiimote_ir_state::visible(t.ir.point[i]) ? "visible" : "not visible");
+            printf("Gyro: %s, zero=%s, raw=(%d,%d,%d), nominal deg/s=(%.2f,%.2f,%.2f)\n",
+                t.gyro.fresh ? "sampling" : "unavailable", t.gyro.calibration.ready ? "ready" : "learning",
+                t.gyro.raw[0], t.gyro.raw[1], t.gyro.raw[2], t.gyro.rate[0], t.gyro.rate[1], t.gyro.rate[2]);
         }
         return 0;
     } catch (const std::exception &e) { fprintf(stderr, "Wiimote viewer: %s\n", e.what()); return 1; }
